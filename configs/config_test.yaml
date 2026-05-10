@@ -1,0 +1,39 @@
+experiment_name: test_small
+seed: 42
+data:
+  raw_dir: D:\\DataDownload\\Massachusetts_Buildings_Dataset\\Massachusetts Buildings Dataset_tiff_datasets
+  crop_size: 256
+  overlap: 64
+  pre_crop: false
+augmentation:
+  normalize: imagenet
+  horizontal_flip: 0.5
+  vertical_flip: 0.5
+  rotation_90: true
+  brightness_contrast: 0.2
+model:
+  encoder: mobilenet_v2
+  encoder_weights: imagenet
+  classes: 1
+  activation: null
+train:
+  batch_size: 4
+  epochs: 2
+  learning_rate: 0.0001
+  optimizer: adam
+  loss: dice
+  amp: true
+  grad_accumulation: 1
+  lr_scheduler: cosine
+  checkpoint_dir: D:/Building_seg20260413/Building_seg/checkpoints
+  log_dir: D:/Building_seg20260413/Building_seg/logs/test_small
+inference:
+  window_size: 256
+  overlap: 64
+  batch_size: 8
+  output_mask_dir: D:/Building_seg20260413/Building_seg/outputs/masks
+  output_contour_dir: D:/Building_seg20260413/Building_seg/outputs/contours
+system:
+  gpu_memory_fraction: 0.75
+  num_workers: 0
+  log_level: INFO
