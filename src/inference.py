@@ -19,6 +19,7 @@ import numpy as np
 import albumentations as A
 from albumentations.pytorch import ToTensorV2
 import rasterio
+from geopandas.io.file import fiona
 from rasterio.features import shapes as rio_shapes
 import torch
 
@@ -139,7 +140,7 @@ def predict_single_image(
         config: Config,
         output_mask_path: Optional[str] = None,
         save_geotiff: bool = True,
-) -> Tuple[np.ndarray, Optional[str], Optional[list]]:
+) -> Tuple[np.ndarray, Optional[str], Optional[list], Optional[object]]:
     """
     对单张影像执行推理，保存二值掩膜并返回。
 
@@ -156,6 +157,7 @@ def predict_single_image(
             - crs_wkt: 坐标系的 WKT 字符串（如果有的话）
             - transform_list: 仿射变换矩阵列表 [origin_x, pixel_x, rotation_x,
                                                   origin_y, rotation_y, pixel_y]
+            - crs_obj: rasterio CRS 对象（保持原始参数顺序）
     """
     if isinstance(model_or_path, str):
         model = _load_model(model_or_path, config)
@@ -170,6 +172,7 @@ def predict_single_image(
         has_geo = src.crs is not None
         crs_wkt = src.crs.to_wkt() if has_geo else None
         transform_list = list(src.transform) if has_geo else None
+        crs_obj = src.crs if has_geo else None  # 保留原始 CRS 对象
 
         # 输出坐标系统信息
         if has_geo:
@@ -177,6 +180,18 @@ def predict_single_image(
             logger.info(f"仿射变换矩阵: {src.transform}")
             print(f"📍 坐标系: {src.crs.to_string()}")
             print(f"   仿射变换: {src.transform}")
+
+            # 尝试获取 EPSG 代码
+            try:
+                epsg = src.crs.to_epsg()
+                if epsg:
+                    logger.info(f"EPSG 代码: {epsg}")
+                    print(f"   EPSG: {epsg}")
+                else:
+                    logger.info("CRS 无 EPSG 代码，使用 WKT")
+                    print(f"   ⚠️  无 EPSG 代码，将使用 WKT")
+            except Exception as e:
+                logger.warning(f"获取 EPSG 代码失败: {e}")
         else:
             logger.info("输入影像无地理参考信息，将使用像素坐标系")
             print(f"📍 坐标系: 无（使用像素坐标系，默认 WGS84 EPSG:4326）")
@@ -226,7 +241,7 @@ def predict_single_image(
         cv2.imwrite(output_mask_path, mask)
         logger.info(f"掩膜已保存为 PNG: {output_mask_path}")
 
-    return mask, crs_wkt, transform_list
+    return mask, crs_wkt, transform_list, crs_obj
 
 
 def predict_batch_folder(
@@ -261,7 +276,10 @@ def predict_batch_folder(
 
     for idx, fname in enumerate(files, start=1):
         img_path = os.path.join(input_dir, fname)
-        out_path = os.path.join(output_dir, f"{os.path.splitext(fname)[0]}_mask.png")
+        # 根据输入文件格式决定输出格式
+        base_name = os.path.splitext(fname)[0]
+        out_ext = '.tif' if fname.lower().endswith(('.tif', '.tiff')) else '.png'
+        out_path = os.path.join(output_dir, f"{base_name}_mask{out_ext}")
         try:
             predict_single_image(img_path, model, config, output_mask_path=out_path, save_geotiff=True)
             logger.info(f"已完成 {idx}/{len(files)}: {fname}")
@@ -289,25 +307,37 @@ def _pixel_to_geo_coords(polygon_coords, transform_list):
 
     Args:
         polygon_coords: 多边形坐标列表 [[x1, y1], [x2, y2], ...]（像素坐标）
-        transform_list: 仿射变换参数 [origin_x, pixel_x, rotation_x,
-                                       origin_y, rotation_y, pixel_y]
+        transform_list: 仿射变换参数 [a, b, c, d, e, f]
+                       对应 GDAL 标准: [pixel_width, rotation_x, origin_x,
+                                      rotation_y, pixel_height, origin_y]
 
     Returns:
         地理坐标列表
     """
-    origin_x = transform_list[0]
-    pixel_size_x = transform_list[1]
-    rotation_x = transform_list[2]
-    origin_y = transform_list[3]
-    rotation_y = transform_list[4]
-    pixel_size_y = transform_list[5]
+    # ✅ 修复：使用正确的 GDAL 仿射变换公式
+    # rasterio 的 transform 顺序: [a, b, c, d, e, f]
+    # 其中:
+    #   a = pixel width (通常为正)
+    #   b = row rotation (通常为0)
+    #   c = x origin (左上角X坐标)
+    #   d = column rotation (通常为0)
+    #   e = pixel height (通常为负，因为Y轴向下)
+    #   f = y origin (左上角Y坐标)
+
+    a = transform_list[0]  # pixel_width
+    b = transform_list[1]  # row_rotation
+    c = transform_list[2]  # origin_x
+    d = transform_list[3]  # column_rotation
+    e = transform_list[4]  # pixel_height (negative)
+    f = transform_list[5]  # origin_y
 
     geo_coords = []
     for px, py in polygon_coords:
-        # GDAL 标准仿射变换公式
-        geo_x = origin_x + px * pixel_size_x + py * rotation_x
-        geo_y = origin_y + px * rotation_y + py * pixel_size_y
+        # ✅ 正确的 GDAL 仿射变换公式
+        geo_x = c + a * px + b * py
+        geo_y = f + d * px + e * py
         geo_coords.append([geo_x, geo_y])
+
     return geo_coords
 
 
@@ -318,6 +348,7 @@ def export_contours(
         min_area: float = 0.0,
         crs_wkt: Optional[str] = None,
         transform_list: Optional[list] = None,
+        crs_obj: Optional[object] = None,
 ) -> None:
     """
     从二值掩膜中提取建筑物多边形并导出为 GeoJSON 或 Shapefile。
@@ -329,6 +360,7 @@ def export_contours(
         min_area: 最小面积（像素²），过滤小于此值的碎斑。
         crs_wkt: 坐标系的 WKT 字符串（可选）。
         transform_list: 仿射变换矩阵列表（可选）。
+        crs_obj: rasterio CRS 对象（可选，优先使用以保持参数顺序）。
     """
     format_lower = format.lower()
 
@@ -357,37 +389,87 @@ def export_contours(
     for geom, value in results:
         # geom 是 GeoJSON-like dict: {'type': 'Polygon', 'coordinates': [...]}
         # 过滤面积
-        if geom['type'] == 'Polygon':
-            outer = geom['coordinates'][0]  # 外环坐标
+        # ⚠️ 关键修复：rio_shapes 返回的坐标是像素坐标，需要转换为地理坐标
+        if has_geo and transform_list:
+            # 转换所有环的坐标（外环 + 内环）
+            coordinates = geom['coordinates']
+            transformed_coordinates = []
 
-            # 如果有地理参考，转换像素坐标为地理坐标
-            if has_geo:
-                geo_outer = _pixel_to_geo_coords(outer, transform_list)
-                geom['coordinates'][0] = geo_outer
+            for ring in coordinates:
+                # ring 是 [[x1,y1], [x2,y2], ...] 格式的像素坐标
+                geo_ring = _pixel_to_geo_coords(ring, transform_list)
+                transformed_coordinates.append(geo_ring)
 
-            # 计算面积（像素面积用于过滤）
-            area = _polygon_area(outer)
-            if area < min_area:
-                continue
+            geom['coordinates'] = transformed_coordinates
+
+            # 使用外环计算面积（用于过滤）- 使用像素面积
+            outer_pixel = coordinates[0]  # 转换前的像素坐标
+            area_pixel = _polygon_area(outer_pixel)
+
+            # 计算地理面积（平方米）- 仅用于记录，不存入 Shapefile
+            outer_geo = transformed_coordinates[0]
+            area_geo = _polygon_area(outer_geo)
+        else:
+            # 无地理参考，直接使用像素坐标
+            outer = geom['coordinates'][0]
+            area_pixel = _polygon_area(outer)
+            area_geo = area_pixel
+
+        # 过滤小面积（使用像素面积）
+        if area_pixel < min_area:
+            continue
 
         features.append({
             "type": "Feature",
-            "properties": {"area": area} if min_area > 0 else {},
+            "properties": {
+                "area_px": round(area_pixel, 2),  # 像素面积
+                "area_m2": round(area_geo / 10000, 2) if has_geo else 0  # 公顷（1公顷=10000平方米）
+            },
             "geometry": geom,
         })
 
     # 根据格式导出
     if format_lower == "geojson":
+        # 构建 GeoJSON FeatureCollection
         geojson_dict = {
             "type": "FeatureCollection",
             "features": features,
-            "crs": {
+        }
+
+        # 如果有地理参考，添加正确的 CRS 信息
+        if has_geo and crs_wkt:
+            try:
+                # 优先使用原始 CRS 对象
+                if crs_obj is not None:
+                    epsg_code = crs_obj.to_epsg()
+                else:
+                    from rasterio.crs import CRS
+                    crs_obj_temp = CRS.from_wkt(crs_wkt)
+                    epsg_code = crs_obj_temp.to_epsg()
+
+                if epsg_code:
+                    # 标准 GeoJSON CRS 声明
+                    geojson_dict["crs"] = {
+                        "type": "name",
+                        "properties": {
+                            "name": f"urn:ogc:def:crs:EPSG::{epsg_code}"
+                        }
+                    }
+                    logger.info(f"GeoJSON CRS 设置为: EPSG:{epsg_code}")
+                else:
+                    # 如果没有 EPSG 代码，使用 WKT
+                    logger.warning("CRS 没有 EPSG 代码，GeoJSON 将不包含 CRS 信息")
+                    logger.warning("建议在 GIS 软件中手动指定坐标系")
+            except Exception as e:
+                logger.warning(f"解析 CRS 失败: {e}，GeoJSON 将不包含 CRS 信息")
+        else:
+            # 无地理参考时使用 WGS84
+            geojson_dict["crs"] = {
                 "type": "name",
                 "properties": {
-                    "name": "EPSG:4326" if not has_geo else "custom"
+                    "name": "urn:ogc:def:crs:EPSG::4326"
                 }
-            } if not has_geo else {}
-        }
+            }
 
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         with open(output_path, "w", encoding="utf-8") as f:
@@ -410,26 +492,132 @@ def export_contours(
                 logger.warning(f"转换几何体失败: {e}")
                 continue
 
-        # 创建 GeoDataFrame
-        gdf = gpd.GeoDataFrame(properties_list, geometry=geometries)
+        # ✅ 关键修复：直接使用 EPSG 代码初始化 GeoDataFrame
+        epsg_code = None
 
-        # 设置坐标系
-        if has_geo:
-            # 使用输入影像的坐标系
-            from rasterio.crs import CRS
-            crs = CRS.from_wkt(crs_wkt)
-            gdf.set_crs(crs.to_string(), inplace=True)
-            logger.info(f"矢量坐标系设置为: {crs.to_string()}")
+        # 优先从 crs_obj 获取 EPSG
+        if has_geo and crs_obj is not None:
+            try:
+                epsg_code = crs_obj.to_epsg()
+                logger.info(f"从 crs_obj 获取到 EPSG: {epsg_code}")
+            except Exception as e:
+                logger.warning(f"从 crs_obj 获取 EPSG 失败: {e}")
+
+        # 如果 crs_obj 没有，从 WKT 获取
+        if epsg_code is None and has_geo and crs_wkt:
+            try:
+                from rasterio.crs import CRS
+                crs_temp = CRS.from_wkt(crs_wkt)
+                epsg_code = crs_temp.to_epsg()
+                logger.info(f"从 WKT 获取到 EPSG: {epsg_code}")
+            except Exception as e:
+                logger.warning(f"从 WKT 获取 EPSG 失败: {e}")
+
+        # 根据是否获取到 EPSG 代码创建 GeoDataFrame
+        if epsg_code:
+            # ✅ 对于 EPSG:26986，fiona 写入的 .prj 文件中 Standard_Parallel 参数顺序是颠倒的
+            # 我们需要手动修正这个问题
+
+            gdf = gpd.GeoDataFrame(properties_list, geometry=geometries, crs=f"EPSG:{epsg_code}")
+            logger.info(f"Shapefile 坐标系设置为: EPSG:{epsg_code}")
+            logger.info(f"GeoDataFrame CRS: {gdf.crs.to_string()}")
+
+            # 导出 Shapefile
+            os.makedirs(os.path.dirname(output_path), exist_ok=True)
+            gdf.to_file(output_path, driver='ESRI Shapefile')
+
+            # ✅ 修正 .prj 文件中的 Standard_Parallel 参数顺序
+            prj_path = output_path.replace('.shp', '.prj')
+            if os.path.exists(prj_path):
+                try:
+                    with open(prj_path, 'r', encoding='utf-8') as f:
+                        prj_content = f.read()
+
+                    # 提取 Standard_Parallel 参数
+                    import re
+                    params = re.findall(r'PARAMETER\["Standard_Parallel_(\d+)",([\d.]+)\]', prj_content)
+
+                    if len(params) >= 2:
+                        sp1_val = float(params[0][1])
+                        sp2_val = float(params[1][1])
+
+                        # 如果 SP1 > SP2，说明顺序颠倒了（这是 fiona/GDAL 的已知问题）
+                        if sp1_val > sp2_val:
+                            logger.warning(f"检测到 Standard_Parallel 参数顺序颠倒: SP1={sp1_val}, SP2={sp2_val}")
+                            logger.info("正在修正参数顺序...")
+
+                            # 使用临时占位符交换两个值
+                            prj_content = prj_content.replace(
+                                f'PARAMETER["Standard_Parallel_1",{sp1_val}]',
+                                f'PARAMETER["Standard_Parallel_1_TEMP",{sp1_val}]'
+                            )
+                            prj_content = prj_content.replace(
+                                f'PARAMETER["Standard_Parallel_2",{sp2_val}]',
+                                f'PARAMETER["Standard_Parallel_2",{sp1_val}]'
+                            )
+                            prj_content = prj_content.replace(
+                                f'PARAMETER["Standard_Parallel_1_TEMP",{sp1_val}]',
+                                f'PARAMETER["Standard_Parallel_1",{sp2_val}]'
+                            )
+
+                            # 写回修正后的内容
+                            with open(prj_path, 'w', encoding='utf-8') as f:
+                                f.write(prj_content)
+
+                            logger.info(f"Standard_Parallel 参数已修正: SP1={sp2_val}, SP2={sp1_val}")
+                            print(f"✅ Standard_Parallel 参数顺序已修正")
+                        else:
+                            logger.info(f"Standard_Parallel 参数顺序正确: SP1={sp1_val}, SP2={sp2_val}")
+
+                    # 记录最终的 .prj 内容
+                    logger.info(f"生成的 .prj 文件内容:\n{prj_content}")
+
+                except Exception as e:
+                    logger.error(f"修正 .prj 文件失败: {e}")
+
+            logger.info(f"轮廓已导出至 (Shapefile): {output_path}，共 {len(features)} 个多边形")
+
+        elif has_geo:
+            # 有地理参考但没有 EPSG 代码，使用 WKT
+            logger.warning("无法获取 EPSG 代码，将使用 WKT")
+            gdf = gpd.GeoDataFrame(properties_list, geometry=geometries)
+            if crs_obj:
+                gdf.set_crs(crs_obj.to_dict(), inplace=True)
+            else:
+                from rasterio.crs import CRS
+                crs_temp = CRS.from_wkt(crs_wkt)
+                gdf.set_crs(crs_temp.to_dict(), inplace=True)
+            logger.info(f"Shapefile 坐标系设置为: {gdf.crs.to_string()}")
+
+            # 导出 Shapefile
+            os.makedirs(os.path.dirname(output_path), exist_ok=True)
+            gdf.to_file(output_path, driver='ESRI Shapefile')
+
+            logger.info(f"轮廓已导出至 (Shapefile): {output_path}，共 {len(features)} 个多边形")
+
+            # 验证生成的 .prj 文件
+            prj_path = output_path.replace('.shp', '.prj')
+            if os.path.exists(prj_path):
+                with open(prj_path, 'r', encoding='utf-8') as f:
+                    prj_content = f.read()
+                logger.info(f"生成的 .prj 文件内容:\n{prj_content}")
         else:
-            # 默认使用 WGS84
-            gdf.set_crs(epsg=4326, inplace=True)
-            logger.info("矢量坐标系设置为: EPSG:4326 (WGS84)")
+            # 无地理参考，使用 WGS84
+            gdf = gpd.GeoDataFrame(properties_list, geometry=geometries, crs="EPSG:4326")
+            logger.info("Shapefile 坐标系设置为: EPSG:4326 (WGS84)")
 
-        # 导出 Shapefile
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        gdf.to_file(output_path, driver='ESRI Shapefile')
+            # 导出 Shapefile
+            os.makedirs(os.path.dirname(output_path), exist_ok=True)
+            gdf.to_file(output_path, driver='ESRI Shapefile')
 
-        logger.info(f"轮廓已导出至 (Shapefile): {output_path}，共 {len(features)} 个多边形")
+            logger.info(f"轮廓已导出至 (Shapefile): {output_path}，共 {len(features)} 个多边形")
+
+        # 验证生成的 .prj 文件
+        prj_path = output_path.replace('.shp', '.prj')
+        if os.path.exists(prj_path):
+            with open(prj_path, 'r', encoding='utf-8') as f:
+                prj_content = f.read()
+            logger.info(f"生成的 .prj 文件内容:\n{prj_content}")
 
 
 # ======================== 自检代码 ========================
@@ -513,7 +701,7 @@ if __name__ == "__main__":
             output_mask_path = os.path.join(config.inference.output_mask_dir, "inference", f"{base_name}_mask.png")
 
             # 推理
-            mask, crs_wkt, transform_list = predict_single_image(
+            mask, crs_wkt, transform_list, crs_obj = predict_single_image(
                 image_path=args.image,
                 model_or_path=model_path,
                 config=config,
@@ -536,6 +724,7 @@ if __name__ == "__main__":
                     min_area=args.min_area,
                     crs_wkt=crs_wkt,
                     transform_list=transform_list,
+                    crs_obj=crs_obj,
                 )
                 print(f"   GeoJSON 已导出: {os.path.basename(contour_path)}")
 
@@ -554,6 +743,7 @@ if __name__ == "__main__":
                         min_area=args.min_area,
                         crs_wkt=crs_wkt,
                         transform_list=transform_list,
+                        crs_obj=crs_obj,
                     )
                     print(f"  📐 Shapefile 已导出: {os.path.basename(shape_path)}")
 
@@ -562,20 +752,101 @@ if __name__ == "__main__":
             print(f"🔍 批量推理模式")
             print(f"输入目录: {args.input_dir}")
             print(f"输出目录: {config.inference.output_mask_dir}")
+            if args.export_contours or args.export_shape:
+                print(f"轮廓导出: GeoJSON={args.export_contours}, Shapefile={args.export_shape}")
+                print(f"最小面积: {args.min_area} 像素²")
             print()
 
             if not os.path.isdir(args.input_dir):
                 print(f"错误：输入目录不存在: {args.input_dir}")
                 sys.exit(1)
 
-            predict_batch_folder(
-                input_dir=args.input_dir,
-                output_dir=config.inference.output_mask_dir,
-                model_path=model_path,
-                config=config,
-            )
+            # 收集所有影像文件
+            exts = ('.tif', '.tiff', '.png', '.jpg', '.jpeg')
+            input_files = [f for f in os.listdir(args.input_dir) if f.lower().endswith(exts)]
 
-            print(f"✅ 批量推理完成")
+            if not input_files:
+                print(f"错误：输入目录中未找到影像文件")
+                sys.exit(1)
+
+            print(f"找到 {len(input_files)} 个影像文件")
+            print()
+
+            # 加载模型一次
+            model = _load_model(model_path, config)
+
+            success_count = 0
+            fail_count = 0
+
+            for idx, fname in enumerate(input_files, start=1):
+                try:
+                    img_path = os.path.join(args.input_dir, fname)
+                    base_name = os.path.splitext(fname)[0]
+
+                    # 决定输出格式
+                    out_ext = '.tif' if fname.lower().endswith(('.tif', '.tiff')) else '.png'
+                    output_mask_path = os.path.join(config.inference.output_mask_dir, f"{base_name}_mask{out_ext}")
+
+                    print(f"[{idx}/{len(input_files)}] 处理: {fname}")
+
+                    # 推理
+                    mask, crs_wkt, transform_list, crs_obj = predict_single_image(
+                        image_path=img_path,
+                        model_or_path=model,
+                        config=config,
+                        output_mask_path=output_mask_path,
+                        save_geotiff=True,
+                    )
+
+                    print(f"  ✅ 掩膜已保存: {os.path.basename(output_mask_path)}")
+                    print(f"  📊 建筑物像素占比: {(mask > 127).sum() / mask.size * 100:.2f}%")
+                    success_count += 1
+
+                    # 导出轮廓（GeoJSON）
+                    if args.export_contours:
+                        contour_path = os.path.join(config.inference.output_contour_dir,
+                                                    f"{base_name}_contours.geojson")
+                        export_contours(
+                            mask=mask,
+                            output_path=contour_path,
+                            format="geojson",
+                            min_area=args.min_area,
+                            crs_wkt=crs_wkt,
+                            transform_list=transform_list,
+                            crs_obj=crs_obj,
+                        )
+                        print(f"  📐 GeoJSON 已导出: {os.path.basename(contour_path)}")
+
+                    # 导出轮廓（Shapefile）
+                    if args.export_shape:
+                        if HAS_GEOPANDAS:
+                            shape_path = os.path.join(config.inference.output_contour_dir, f"{base_name}_contours.shp")
+                            export_contours(
+                                mask=mask,
+                                output_path=shape_path,
+                                format="shapefile",
+                                min_area=args.min_area,
+                                crs_wkt=crs_wkt,
+                                transform_list=transform_list,
+                                crs_obj=crs_obj,
+                            )
+                            print(f"   Shapefile 已导出: {os.path.basename(shape_path)}")
+                        else:
+                            print(f"  ⚠️  跳过 Shapefile 导出：缺少 geopandas")
+
+                    print()
+
+                except Exception as e:
+                    fail_count += 1
+                    print(f"  ❌ 处理失败: {e}")
+                    logger.error(f"处理 {fname} 失败: {e}")
+
+            print("\n" + "=" * 60)
+            print(f"批量推理完成！")
+            print(f"  成功: {success_count}/{len(input_files)}")
+            print(f"  失败: {fail_count}/{len(input_files)}")
+            print("=" * 60)
+            logger.info(f"批量推理完成：成功 {success_count}/{len(input_files)}，失败 {fail_count}。")
 
         else:
             # 默认模式：对 test/ 目录下的全部影像进行推理
@@ -626,7 +897,7 @@ if __name__ == "__main__":
                     # 推理
                     output_mask_path = os.path.join(config.inference.output_mask_dir, "test", f"{base_name}_mask.png")
 
-                    mask, crs_wkt, transform_list = predict_single_image(
+                    mask, crs_wkt, transform_list, crs_obj = predict_single_image(
                         image_path=test_image,
                         model_or_path=model,
                         config=config,
@@ -649,6 +920,7 @@ if __name__ == "__main__":
                             min_area=args.min_area,
                             crs_wkt=crs_wkt,
                             transform_list=transform_list,
+                            crs_obj=crs_obj,
                         )
                         print(f"  📐 GeoJSON 已导出: {os.path.basename(contour_path)}")
 
@@ -664,6 +936,7 @@ if __name__ == "__main__":
                                 min_area=args.min_area,
                                 crs_wkt=crs_wkt,
                                 transform_list=transform_list,
+                                crs_obj=crs_obj,
                             )
                             print(f"   Shapefile 已导出: {os.path.basename(shape_path)}")
                         else:
