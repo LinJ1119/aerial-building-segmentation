@@ -93,7 +93,7 @@ checkpoints/*.onnx
 # --------------------------------------------
 logs/
 *.log
-outputs/
+outputs/*
 runs/
 tensorboard_logs/
 wandb/
@@ -182,8 +182,12 @@ outputs/masks/*
 !outputs/contours/
 outputs/contours/*
 
-# --- 放行三个目标子目录 ---
+# --- 放行三个目标子目录及其所有文件 ---
 !outputs/masks/test20260511/
+!outputs/masks/test20260511/*
 !outputs/masks/evaluation/
+!outputs/masks/evaluation/*
 !outputs/contours/test20260511/
+!outputs/contours/test20260511/*
+
 
